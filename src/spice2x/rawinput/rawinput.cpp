@@ -5,6 +5,8 @@
 #include <cstdarg>
 #include <iterator>
 #include <map>
+#include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,6 +48,119 @@ namespace rawinput {
     // the price we pay for making spice overlay consume from raw input
     // making focus detection a nightmare
     bool OS_WINDOW_ACTIVE = false;
+
+    static USAGE hid_value_usage(const HIDP_VALUE_CAPS &caps) {
+        return caps.IsRange ? caps.Range.UsageMin : caps.NotRange.Usage;
+    }
+
+    static std::vector<std::string> hid_axis_labels(const std::vector<std::string> &names) {
+        // keep usage names intact for touch parsing; number duplicates only for display.
+        auto labels = names;
+        for (size_t i = 0; i < names.size(); i++) {
+            if (std::count(names.begin(), names.end(), names[i]) > 1) {
+                labels[i] = fmt::format("{} ({})", names[i], i + 1);
+            }
+        }
+        return labels;
+    }
+
+    static bool has_indexed_hid_value(const HIDP_VALUE_CAPS &caps) {
+        // GetData does not return usage value arrays.
+        return caps.IsRange || caps.ReportCount == 1;
+    }
+
+    // a successful but empty report must not trigger the parser-error fallback.
+    using IndexedHIDValues = std::optional<std::span<const HIDP_DATA>>;
+
+    static IndexedHIDValues read_hid_indexed_values(
+            Device &device, PCHAR report, ULONG report_length) {
+        auto &hid = *device.hidInfo;
+        auto &values = hid.value_report_data;
+        if (values.empty()) {
+            return std::nullopt;
+        }
+
+        // read all indexed fields into the device's reusable buffer.
+        ULONG count = static_cast<ULONG>(values.size());
+        const auto status = HidP_GetData(HidP_Input, values.data(), &count,
+            hid.preparsed_data.get(), report, report_length);
+        if (status == HIDP_STATUS_SUCCESS) {
+            return std::span<const HIDP_DATA>(values.data(), count);
+        }
+
+        // warn once per device, not once per input report.
+        if (!hid.value_report_error_logged) {
+            log_warning("rawinput", "device {}: indexed HID read failed ({:#x}); "
+                "using usage lookup for unambiguous axes",
+                device.name, static_cast<ULONG>(status));
+            hid.value_report_error_logged = true;
+        }
+        return std::nullopt;
+    }
+
+    static bool hid_usage_lookup_is_unique(const DeviceHIDInfo &hid, const HIDP_VALUE_CAPS &caps) {
+        const USAGE usage = hid_value_usage(caps);
+        for (const auto &other : hid.value_caps_list) {
+            // only another field on the same report and usage page can conflict.
+            if (&other == &caps || other.ReportID != caps.ReportID ||
+                    other.UsagePage != caps.UsagePage) {
+                continue;
+            }
+
+            // collection zero searches all collections; a nonzero collection restricts the lookup.
+            if (caps.LinkCollection != 0 && other.LinkCollection != caps.LinkCollection) {
+                continue;
+            }
+
+            // a single usage or any member of a usage range can match the requested axis.
+            if (other.IsRange) {
+                if (other.Range.UsageMin <= usage && usage <= other.Range.UsageMax) {
+                    return false;
+                }
+            } else if (other.NotRange.Usage == usage) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static std::optional<ULONG> read_hid_value(const DeviceHIDInfo &hid,
+            const HIDP_VALUE_CAPS &caps, IndexedHIDValues indexed_values,
+            PCHAR report, ULONG report_length) {
+        // leave axes from other reports untouched.
+        if (report_length == 0 || caps.ReportID != static_cast<UCHAR>(report[0])) {
+            return std::nullopt;
+        }
+
+        // the data index distinguishes axes even when their usages are identical.
+        const bool indexed = has_indexed_hid_value(caps);
+        if (indexed && indexed_values) {
+            const USHORT index = caps.IsRange ? caps.Range.DataIndexMin : caps.NotRange.DataIndex;
+            const auto entry = std::find_if(indexed_values->begin(), indexed_values->end(),
+                [index](const HIDP_DATA &item) { return item.DataIndex == index; });
+            if (entry != indexed_values->end()) {
+                return entry->RawValue;
+            }
+
+            // wine may omit a range from GetData while reporting its public ReportCount as one.
+            if (!caps.IsRange) {
+                return std::nullopt;
+            }
+        }
+
+        // never substitute another axis when falling back from an indexed read.
+        if (indexed && !hid_usage_lookup_is_unique(hid, caps)) {
+            return std::nullopt;
+        }
+
+        // preserve the legacy usage read for arrays and unambiguous fallback values.
+        ULONG value = 0;
+        if (HidP_GetUsageValue(HidP_Input, caps.UsagePage, caps.LinkCollection, hid_value_usage(caps),
+                &value, hid.preparsed_data.get(), report, report_length) != HIDP_STATUS_SUCCESS) {
+            return std::nullopt;
+        }
+        return value;
+    }
 }
 
 // serialize replacement with input and output users, matching teardown lock order
@@ -236,28 +351,38 @@ void rawinput::RawInputManager::devices_scan_rawinput(const std::string &device_
     // get number of devices
     UINT device_no = 0;
     if (GetRawInputDeviceList(nullptr, &device_no, sizeof(RAWINPUTDEVICELIST)) == (UINT)-1) {
+        log_warning("rawinput", "failed to count raw input devices: {}", GetLastError());
         return;
     }
     if (!device_no) {
         return;
     }
 
-    // get device list
-    std::shared_ptr<RAWINPUTDEVICELIST> device_list(new RAWINPUTDEVICELIST[device_no]);
-    GetRawInputDeviceList(device_list.get(), &device_no, sizeof(RAWINPUTDEVICELIST));
-    if (!device_no) {
-        return;
+    // a hotplug between calls can change the required capacity or the number returned
+    std::vector<RAWINPUTDEVICELIST> device_list;
+    for (;;) {
+        device_list.resize(device_no);
+        const auto count = GetRawInputDeviceList(
+                device_list.data(), &device_no, sizeof(RAWINPUTDEVICELIST));
+        if (count != (UINT)-1) {
+            device_list.resize(count);
+            break;
+        }
+        const auto error = GetLastError();
+        if (error != ERROR_INSUFFICIENT_BUFFER) {
+            log_warning("rawinput", "failed to enumerate raw input devices: {}", error);
+            return;
+        }
     }
 
     // hotplug gives us an interface path rather than a RawInput handle, so find its
     // matching entry; an empty path means this is a full device scan
-    for (UINT device_cur_index = 0; device_cur_index < device_no; device_cur_index++) {
-        auto device = &device_list.get()[device_cur_index];
+    for (auto &device : device_list) {
         if (device_name.length() == 0) {
-            devices_scan_rawinput(device, false);
-        } else if (device_name == rawinput::RawInputManager::rawinput_get_device_name(device->hDevice)) {
+            devices_scan_rawinput(&device, false);
+        } else if (device_name == rawinput::RawInputManager::rawinput_get_device_name(device.hDevice)) {
             log_info("rawinput", "scanning device: {}", device_name);
-            devices_scan_rawinput(device, true);
+            devices_scan_rawinput(&device, true);
         }
     }
 }
@@ -642,6 +767,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
 
             for (int value_cap_num = 0; value_cap_num < value_cap_length; value_cap_num++) {
                 auto &value_caps = value_cap_data[value_cap_num];
+                const USAGE usage = hid_value_usage(value_caps);
 
                 if (is_dao_iidx && value_caps.BitSize == 8) { 
                     log_info("rawinput", "Override analog range for device {}. Replacing [{}, {}] with [{}, {}]",
@@ -672,7 +798,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
                 }
 
                 // fix up hat switch to initially report as neutral position
-                if (value_caps.UsagePage == 0x1 && value_caps.Range.UsageMin == 0x39) {
+                if (value_caps.UsagePage == 0x1 && usage == 0x39) {
                     value_states[value_cap_num] = -1.f;
                 }
 
@@ -680,7 +806,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
                 value_caps_list.emplace_back(value_caps);
 
                 // names
-                const char *name = usb_hid_get_usage_text(value_caps.UsagePage, value_caps.Range.UsageMin);
+                const char *name = usb_hid_get_usage_text(value_caps.UsagePage, usage);
                 value_caps_names.emplace_back(name ? name : "Analog Control");
                 free((void *) name);
             }
@@ -818,6 +944,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             new_device.hidInfo->button_output_caps_list = std::move(button_output_caps_list);
             new_device.hidInfo->button_output_caps_names = std::move(button_output_caps_names);
             new_device.hidInfo->value_caps_list = std::move(value_caps_list);
+            new_device.hidInfo->value_caps_labels = hid_axis_labels(value_caps_names);
             new_device.hidInfo->value_caps_names = std::move(value_caps_names);
             new_device.hidInfo->value_output_caps_list = std::move(value_output_caps_list);
             new_device.hidInfo->value_output_caps_names = std::move(value_output_caps_names);
@@ -840,6 +967,17 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             new_device.hidInfo->value_states_raw = std::move(value_states_raw);
             new_device.hidInfo->value_output_states = std::move(value_output_states);
             new_device.hidInfo->bind_value_states = std::move(bind_value_states);
+
+            // size the scratch buffer once for devices with indexed input values.
+            auto &hid = *new_device.hidInfo;
+            if (std::any_of(hid.value_caps_list.begin(), hid.value_caps_list.end(),
+                    has_indexed_hid_value)) {
+                hid.value_report_data.resize(HidP_MaxDataListLength(HidP_Input, hid.preparsed_data.get()));
+                if (hid.value_report_data.empty()) {
+                    log_warning("rawinput", "device {}: no HID report data for scalar values",
+                        new_device.name);
+                }
+            }
 
             // check for touch screen
             if (rawinput::touch::is_touchscreen(&new_device)) {
@@ -1418,57 +1556,20 @@ void rawinput::RawInputManager::devices_register() {
 
 void rawinput::RawInputManager::devices_unregister() {
 
-    // unregister keyboard
-    RAWINPUTDEVICE keyboard_device {};
-    if (rawinput::NOLEGACY) {
-        keyboard_device.dwFlags = RIDEV_NOLEGACY | RIDEV_INPUTSINK | RIDEV_REMOVE;
-    } else {
-        keyboard_device.dwFlags = RIDEV_INPUTSINK | RIDEV_REMOVE;
+    const RAWINPUTDEVICE devices[] = {
+        {1, 0x06, RIDEV_REMOVE, nullptr}, // keyboard
+        {1, 0x07, RIDEV_REMOVE, nullptr}, // keypad
+        {1, 0x02, RIDEV_REMOVE, nullptr}, // mouse
+        {1, 0x04, RIDEV_REMOVE, nullptr}, // joystick
+        {1, 0x05, RIDEV_REMOVE, nullptr}, // gamepad
+        {0x0D, 0x00, RIDEV_PAGEONLY | RIDEV_REMOVE, nullptr}, // digitizer
+    };
+    for (const auto &device : devices) {
+        if (!RegisterRawInputDevices(&device, 1, sizeof(device))) {
+            log_warning("rawinput", "failed to unregister usage {:#x}:{:#x}: {}",
+                    device.usUsagePage, device.usUsage, GetLastError());
+        }
     }
-    keyboard_device.usUsagePage = 1;
-    keyboard_device.usUsage = 0x06;
-    keyboard_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&keyboard_device, 1, sizeof(keyboard_device));
-
-    // unregister keypad
-    RAWINPUTDEVICE keypad_device {};
-    keypad_device.dwFlags = RIDEV_INPUTSINK | RIDEV_REMOVE;
-    keypad_device.usUsagePage = 1;
-    keypad_device.usUsage = 0x07;
-    keypad_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&keypad_device, 1, sizeof(keypad_device));
-
-    // unregister mouse
-    RAWINPUTDEVICE mouse_device {};
-    mouse_device.dwFlags = RIDEV_INPUTSINK | RIDEV_REMOVE;
-    mouse_device.usUsagePage = 1;
-    mouse_device.usUsage = 0x02;
-    mouse_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&mouse_device, 1, sizeof(mouse_device));
-
-    // unregister joystick
-    RAWINPUTDEVICE joystick_device {};
-    joystick_device.dwFlags = RIDEV_INPUTSINK | RIDEV_REMOVE;
-    joystick_device.usUsagePage = 1;
-    joystick_device.usUsage = 0x04;
-    joystick_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&joystick_device, 1, sizeof(joystick_device));
-
-    // unregister gamepad
-    RAWINPUTDEVICE gamepad_device {};
-    gamepad_device.dwFlags = RIDEV_INPUTSINK | RIDEV_REMOVE;
-    gamepad_device.usUsagePage = 1;
-    gamepad_device.usUsage = 0x06;
-    gamepad_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&gamepad_device, 1, sizeof(gamepad_device));
-
-    // unregister digitizer
-    RAWINPUTDEVICE digitizer_device {};
-    digitizer_device.dwFlags = RIDEV_PAGEONLY | RIDEV_INPUTSINK | RIDEV_REMOVE;
-    digitizer_device.usUsagePage = 0x0D;
-    digitizer_device.usUsage = 0x00;
-    digitizer_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&digitizer_device, 1, sizeof(digitizer_device));
 }
 
 void rawinput::RawInputManager::devices_destruct() {
@@ -1518,6 +1619,10 @@ void rawinput::RawInputManager::devices_destruct(Device *device, bool log) {
     {
         std::lock_guard<std::mutex> lock(*device->mutex);
         device_type = device->type;
+        if (device_type == XINPUT_GAMEPAD) {
+            const auto player = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(device->handle));
+            XINPUT_MGR->clear_output_state(player);
+        }
         device->type = DESTROYED;
     }
 
@@ -1757,10 +1862,13 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
 
                         // check wheel
                         if (data_mouse.usButtonFlags & RI_MOUSE_WHEEL) {
-                            if ((short) data_mouse.usButtonData != 0) {
+                            const auto delta = static_cast<int16_t>(data_mouse.usButtonData);
+                            if (delta != 0) {
                                 device.updated = true;
+                                const auto total = device.mouseInfo->wheel_remainder + delta;
+                                device.mouseInfo->pos_wheel += total / WHEEL_DELTA;
+                                device.mouseInfo->wheel_remainder = total % WHEEL_DELTA;
                             }
-                            device.mouseInfo->pos_wheel += ((short) data_mouse.usButtonData) / WHEEL_DELTA;
                         }
 
                         break;
@@ -1819,6 +1927,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
 
                         // get HID data
                         auto &data_hid = data->data.hid;
+                        auto &hid = *device.hidInfo;
 
                         // a single WM_INPUT may carry more than one HID report from the same
                         // device: bRawData holds dwCount reports of dwSizeHid bytes each (the
@@ -1827,7 +1936,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                         // https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawhid
                         const DWORD hid_report_count = data_hid.dwCount > 0 ? data_hid.dwCount : 1;
                         for (DWORD hid_report_index = 0; hid_report_index < hid_report_count; hid_report_index++) {
-                            auto *report_data = reinterpret_cast<BYTE *>(data_hid.bRawData)
+                            auto *report_data = reinterpret_cast<PCHAR>(data_hid.bRawData)
                                     + (size_t) hid_report_index * data_hid.dwSizeHid;
 
                             // parse reports
@@ -1840,8 +1949,8 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                                         input_group.link_collection,
                                         usages.data(),
                                         &usages_length,
-                                        reinterpret_cast<PHIDP_PREPARSED_DATA>(device.hidInfo->preparsed_data.get()),
-                                        reinterpret_cast<PCHAR>(report_data),
+                                        hid.preparsed_data.get(),
+                                        report_data,
                                         data_hid.dwSizeHid) != HIDP_STATUS_SUCCESS) {
 
                                     // log_warning(
@@ -1899,24 +2008,19 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                                 }
                             }
 
-                            // analogs
-                            for (auto cap_num = 0; cap_num < device.hidInfo->caps.NumberInputValueCaps; cap_num++) {
-                                auto &value_caps = device.hidInfo->value_caps_list[cap_num];
+                            // read the indexed analog values once for this report.
+                            const auto indexed_values =
+                                read_hid_indexed_values(device, report_data, data_hid.dwSizeHid);
 
-                                // get value
-                                LONG value_raw = 0;
-                                if (HidP_GetUsageValue(
-                                        HidP_Input,
-                                        value_caps.UsagePage,
-                                        value_caps.LinkCollection,
-                                        value_caps.Range.UsageMin,
-                                        reinterpret_cast<ULONG *>(&value_raw),
-                                        reinterpret_cast<PHIDP_PREPARSED_DATA>(device.hidInfo->preparsed_data.get()),
-                                        reinterpret_cast<CHAR *>(report_data),
-                                        data_hid.dwSizeHid) != HIDP_STATUS_SUCCESS)
-                                {
+                            // update the existing analog slots in binding order.
+                            for (size_t cap_num = 0; cap_num < hid.value_caps_list.size(); cap_num++) {
+                                auto &value_caps = hid.value_caps_list[cap_num];
+                                const auto raw = read_hid_value(hid, value_caps, indexed_values,
+                                    report_data, data_hid.dwSizeHid);
+                                if (!raw) {
                                     continue;
                                 }
+                                LONG value_raw = static_cast<LONG>(*raw);
 
                                 // get min and max
                                 LONG value_min = value_caps.LogicalMin;
@@ -1924,7 +2028,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
 
                                 float value;
                                 // 0x1 == generic desktop, 0x39 == hat switch
-                                if (value_caps.UsagePage == 0x1 && value_caps.Range.UsageMin == 0x39) {
+                                if (value_caps.UsagePage == 0x1 && hid_value_usage(value_caps) == 0x39) {
                                     if (value_min <= value_raw && value_raw <= value_max) {
                                         // scale to float; minimum valid value is UP, and increases in clockwise order
                                         value = (float) (value_raw - value_min) / (float) (value_max - value_min);
@@ -1939,9 +2043,9 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                                     if (value_caps.LogicalMin < 0 &&
                                         0 < value_caps.BitSize && value_caps.BitSize < 32) {
 
-                                        ULONG raw = static_cast<ULONG>(value_raw) & ((1u << value_caps.BitSize) - 1u);
+                                        const ULONG bits = *raw & ((1u << value_caps.BitSize) - 1u);
                                         const ULONG sign_bit = 1u << (value_caps.BitSize - 1);
-                                        value_raw = static_cast<LONG>((raw ^ sign_bit) - sign_bit);
+                                        value_raw = static_cast<LONG>((bits ^ sign_bit) - sign_bit);
                                     }
 
                                     // automatic calibration

@@ -66,6 +66,7 @@ namespace rawinput {
         double key_down[16];
         long pos_x, pos_y;
         long pos_wheel;
+        int32_t wheel_remainder = 0;
     };
 
     struct DeviceKeyboardInfo {
@@ -126,6 +127,7 @@ namespace rawinput {
         std::vector<std::string> button_output_caps_names;
         std::vector<HIDP_VALUE_CAPS> value_caps_list;
         std::vector<std::string> value_caps_names;
+        std::vector<std::string> value_caps_labels;
         std::vector<HIDP_VALUE_CAPS> value_output_caps_list;
         std::vector<std::string> value_output_caps_names;
 
@@ -141,6 +143,8 @@ namespace rawinput {
         std::vector<float> value_states;
         std::vector<LONG> value_states_raw;
         std::vector<float> value_output_states;
+        std::vector<HIDP_DATA> value_report_data;
+        bool value_report_error_logged = false;
 
         // for config binding function
         std::vector<float> bind_value_states;
