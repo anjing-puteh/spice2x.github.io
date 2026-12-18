@@ -4,6 +4,7 @@
 #include <ranges>
 #include <vector>
 
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -388,6 +389,14 @@ int main_implementation(int argc, char *argv[]) {
             log_warning("graphics", "invalid parameter specified for -vsyncbuffer: {}", n);
         }
     }
+    if (options.MaximumFrameLatency.is_active()) {
+        const auto n = options.MaximumFrameLatency.value_uint32();
+        if (1 <= n && n <= 20) {
+            GRAPHICS_MAX_FRAME_LATENCY = n;
+        } else {
+            log_warning("graphics", "invalid -maxframelatency: {} (expected 1-20)", n);
+        }
+    }
     if (options.spice2x_IIDXNoSub.value_bool()) {
         GRAPHICS_FORCE_SINGLE_ADAPTER = true;
         GRAPHICS_PREVENT_SECONDARY_WINDOWS = true;
@@ -492,6 +501,9 @@ int main_implementation(int argc, char *argv[]) {
     }
     if (options.EnableAMI2000Module.value_bool()) {
         attach_ami2000 = true;
+    }
+    if (options.EnableSCIUNITModule.value_bool()) {
+        attach_sciunit = true;
     }
     if (options.EnableDevicePassthrough.value_bool()) {
         hooks::device::ENABLE = false;
@@ -1223,6 +1235,14 @@ int main_implementation(int argc, char *argv[]) {
         auto &name = options.DownmixAudioToStereo.value_text();
         hooks::audio::DOWNMIX_ALGORITHM = hooks::audio::Downmix::name_to_algorithm(name.c_str());
     }
+    if (options.AsioBufferSize.is_active()) {
+        const auto frames = options.AsioBufferSize.value_uint32();
+        if (frames <= LONG_MAX) {
+            WrappedAsio::BUFFER_SIZE_OVERRIDE = static_cast<long>(frames);
+        } else {
+            log_warning("audio", "invalid -asiobuffersize: expected 0 or a positive frame count");
+        }
+    }
     if (options.AsioDownmixToStereo.is_active()) {
         // routes the selected pair onto the device's 2.0 front output; a non-None selection
         // implies force-two-channel (see WrappedAsio::force_two_channels)
@@ -1555,6 +1575,8 @@ int main_implementation(int argc, char *argv[]) {
             acio::MDXF_BUFFER_FILL_MODE = acio::MDXFBufferFillMode::THREAD_MODE;
         } else if (options.DDRP4IOBufferMode.value_text() == "backfill") {
             acio::MDXF_BUFFER_FILL_MODE = acio::MDXFBufferFillMode::BACKFILL_MODE;
+        } else if (options.DDRP4IOBufferMode.value_text() == "timestamp") {
+            acio::MDXF_BUFFER_FILL_MODE = acio::MDXFBufferFillMode::TIMESTAMP_MODE;
         }
     }
 

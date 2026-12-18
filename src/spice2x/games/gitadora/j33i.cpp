@@ -72,29 +72,30 @@ bool games::gitadora::J33ISerialDevice::parse_msg(
             memset(&payload, 0, sizeof(J33I_IO_STATUS));
 
             auto &buttons = get_buttons();
-            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1R])) {
+            GameAPI::Buttons::PollContext poll_context;
+            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1R], &poll_context)) {
                 payload.buttons |= 1 << GUITAR_BTN_R;
             }
 
-            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1G])) {
+            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1G], &poll_context)) {
                 payload.buttons |= 1 << GUITAR_BTN_G;
             }
 
-            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1B])) {
+            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1B], &poll_context)) {
                 payload.buttons |= 1 << GUITAR_BTN_B;
             }
 
-            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1Y])) {
+            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1Y], &poll_context)) {
                 payload.buttons |= 1 << GUITAR_BTN_Y;
             }   
 
-            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1P])) {
+            if (GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1P], &poll_context)) {
                 payload.buttons |= 1 << GUITAR_BTN_P;
             }
 
 
-            const auto pick_up = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1PickUp]);
-            const auto pick_down = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1PickDown]);
+            const auto pick_up = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1PickUp], &poll_context);
+            const auto pick_down = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1PickDown], &poll_context);
             if (!games::gitadora::PICK_ALGO.has_value()) {
                 // legacy behavior (detect rising edges only, input for 1 frame)
                 if (pick_up) {
@@ -136,26 +137,26 @@ bool games::gitadora::J33ISerialDevice::parse_msg(
 
             // get x,y,z analog values [-0.5f, 0.5f]
             float x = is_player_lefty(0) ? 0.3f : -0.5f;
-            auto x_analog = analogs[Analogs::GuitarP1WailX];
+            auto &x_analog = analogs[Analogs::GuitarP1WailX];
             if (x_analog.isSet()) {
                 x = GameAPI::Analogs::getState(RI_MGR, x_analog) - 0.5f;
             }
 
             float y = 0.f;
-            auto y_analog = analogs[Analogs::GuitarP1WailY];
+            auto &y_analog = analogs[Analogs::GuitarP1WailY];
             if (y_analog.isSet()) {
                 y = GameAPI::Analogs::getState(RI_MGR, y_analog) - 0.5f;
             }
 
             float z = 0.f;
-            auto z_analog = analogs[Analogs::GuitarP1WailZ];
+            auto &z_analog = analogs[Analogs::GuitarP1WailZ];
             if (z_analog.isSet()) {
                 z = GameAPI::Analogs::getState(RI_MGR, z_analog) - 0.5f;
             }
 
             // handle digital wail up/down
-            const auto wail_up = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1WailUp]);
-            const auto wail_down = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1WailDown]);
+            const auto wail_up = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1WailUp], &poll_context);
+            const auto wail_down = GameAPI::Buttons::getState(RI_MGR, buttons[Buttons::GuitarP1WailDown], &poll_context);
             const auto wail_result =
                 socd::get_guitar_wail(0, wail_up, wail_down, get_performance_milliseconds());
             if (!is_player_lefty(0)) {

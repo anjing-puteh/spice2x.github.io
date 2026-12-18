@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -9,6 +10,7 @@
 #include "button.h"
 #include "analog.h"
 #include "light.h"
+#include "util/time.h"
 
 namespace launcher {
     struct Options;
@@ -62,14 +64,37 @@ namespace GameAPI {
             }
         }
 
-        /**
-         * Returns the state of whether a button is pressed or not.
-         * Highly recommended to use either of these two functions than the other two below them.
-         *
-         * @return either a GameAPI::Buttons::State::BUTTON_PRESSED or a Game::API::Buttons::State::BUTTON_NOT_PRESSED
-         */
-        State getState(rawinput::RawInputManager *manager, Button &button, bool check_alts = true);
-        State getState(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button, bool check_alts = true);
+        // create once per gameplay report. Overrides and untimed bindings stay live.
+        struct PollContext {
+            const double cutoff = get_performance_seconds();
+        };
+
+        // omit the context for live reads (e.g. service buttons and API queries)
+        State getState(rawinput::RawInputManager *manager, Button &button,
+                const PollContext *context = nullptr);
+        State getState(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button,
+                const PollContext *context = nullptr);
+        State getState(rawinput::RawInputManager *manager, Button &button, bool check_alts);
+        State getState(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button, bool check_alts);
+
+        using Transition = rawinput::ButtonTiming::Edge;
+
+        // keep one cursor per logical button per consumer; reset it when rebinding
+        struct PollCursor {
+            struct Binding {
+                double sampled_at = 0.0;
+                bool pressed = false;
+            };
+            std::vector<Binding> bindings;
+            std::vector<Transition> transitions;
+        };
+
+        // return the current state and list changes since the last poll in time order.
+        // the first poll leaves cursor.transitions empty. Alternatives count as one button.
+        // mouse, keyboard and HID buttons retain up to 32 debounced transitions per binding.
+        // timestamps use performance-clock seconds; other inputs use the poll time.
+        State poll(rawinput::RawInputManager *manager, Button &button, PollCursor &cursor,
+                const PollContext *context = nullptr);
 
         /**
          * Returns the current velocity of a button.
@@ -77,8 +102,10 @@ namespace GameAPI {
          * When pressed, the velocity can be anywhere in the range [0, 1]
          * @return velocity in the range [0, 1]
          */
-        float getVelocity(rawinput::RawInputManager *manager, Button &button);
-        float getVelocity(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button);
+        float getVelocity(rawinput::RawInputManager *manager, Button &button,
+                const PollContext *context = nullptr);
+        float getVelocity(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button,
+                const PollContext *context = nullptr);
     }
 
     namespace Analogs {
@@ -110,6 +137,16 @@ namespace GameAPI {
         float getState(rawinput::RawInputManager *manager, rawinput::Device *device, Analog &analog);
         float getState(rawinput::RawInputManager *manager, Analog &analog);
         float getState(std::unique_ptr<rawinput::RawInputManager> &manager, Analog &analog);
+        float getStateOr(std::unique_ptr<rawinput::RawInputManager> &manager, Analog &analog, float fallback);
+
+        template<unsigned int Positions>
+        unsigned int getCircularPosition(
+                std::unique_ptr<rawinput::RawInputManager> &manager, Analog &analog) {
+            static_assert(Positions > 0);
+            // use equal-width bins, keeping an exact 1.0 in the last bin
+            const float value = getState(manager, analog);
+            return static_cast<unsigned int>(std::clamp(value * Positions, 0.f, Positions - 1.f));
+        }
     }
 
     namespace Lights {

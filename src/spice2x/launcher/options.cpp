@@ -2128,7 +2128,19 @@ static constexpr launcher::OptionsStruct<OptionDefinition> OPTION_DEFINITIONS = 
             "(at the cost of slightly increased latency).",
         .type = OptionType::Integer,
         .setting_name = "16",
-        .category = OptionCategory::AudioConversion,
+        .category = OptionCategory::Audio,
+    },
+    .AsioBufferSize{
+        .title = "ASIO Buffer Size Override",
+        .name = "asiobuffersize",
+        .desc = "Overrides the preferred buffer size reported to games that use native ASIO.\n\n"
+            " * Leave blank for driver's reported preferred size\n"
+            " * Type 0 for driver's reported minimum size\n"
+            " * A positive integer for the desired frame count (NOT milliseconds)\n\n"
+            "Sizes outside the driver's reported range or step pattern are ignored. "
+            "The game will use the driver's preferred size instead.",
+        .type = OptionType::Integer,
+        .category = OptionCategory::Audio,
     },
     .AsioDownmixToStereo{
         .title = "ASIO 7.1 to Stereo Downmix",
@@ -3077,15 +3089,17 @@ static constexpr launcher::OptionsStruct<OptionDefinition> OPTION_DEFINITIONS = 
         .desc =
             "Remember to restart after changing this value.\n\n"
             "Sets the algorithm used to populate entries to the buffer of controller polls read by the game.\n\n"
-            "auto (default): thread mode if <120Hz, backfill if >=120Hz\n\n"
-            "thread: starts a thread to periodically insert polls into the buffer\n\n"
-            "backfill: fills the buffer on each frame with last known state info at short regular intervals up to the current time, then writes the current state.\n\n"
-            "Only has an effect when emulating P4IO (arkmdxp4.dll).",
+            "auto (default): uses timestamp mode.\n\n"
+            "timestamp: use accurate HID timestamps.\n\n"
+            "thread: starts a thread to periodically insert polls into the buffer.\n\n"
+            "backfill: fills the buffer each frame with the last known panel state at regular intervals.\n\n"
+            "Only affects MDXF foot panels on P4IO and BIO2.",
         .type = OptionType::Enum,
         .game_name = "Dance Dance Revolution",
         .category = OptionCategory::AdvancedGameOptions,
         .elements = {
             {"auto", ""},
+            {"timestamp", ""},
             {"thread", ""},
             {"backfill", ""},
         },
@@ -3142,6 +3156,17 @@ static constexpr launcher::OptionsStruct<OptionDefinition> OPTION_DEFINITIONS = 
             {"2", "double buffer"},
             {"3", "triple buffer"},
         },
+    },
+    .MaximumFrameLatency{
+        .title = "Render Queue Limit (D3D9Ex)",
+        .name = "maxframelatency",
+        .desc = "Limits how many frames the CPU can queue ahead of the GPU (1-20). "
+                "Lower values may reduce input lag but may cause stuttering.\n\n"
+                "The typical default is 3. Try 1 or 2 to reduce input latency. "
+                "Leave blank to use the game or driver settings.",
+        .type = OptionType::Integer,
+        .setting_name = "1-20",
+        .category = OptionCategory::Graphics,
     },
     .SDVXWindowedSubscreenSize{
         .title = "SDVX Windowed Subscreen Size",

@@ -222,6 +222,7 @@ namespace launcher {
         T VolumeBoost;
         T AudioResample;
         T AudioExclusiveBuffer;
+        T AsioBufferSize;
         T AsioDownmixToStereo;
         T DelayBy5Seconds;
         T spice2x_DelayByNSeconds;
@@ -319,6 +320,7 @@ namespace launcher {
         T NostalgiaPoke;
         T NostalgiaTouchMode;
         T ForceBackBufferCount;
+        T MaximumFrameLatency;
         T SDVXWindowedSubscreenSize;
         T SDVXWindowedSubscreenPosition;
         T SDVXWindowedSubscreenBorderless;

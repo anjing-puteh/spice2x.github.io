@@ -1,6 +1,8 @@
 #include "api.h"
 
+#include <algorithm>
 #include <cassert>
+#include <mutex>
 #include <optional>
 
 #include "games/io.h"
@@ -66,13 +68,76 @@ std::vector<Button> GameAPI::Buttons::sortButtons(
 }
 
 namespace GameAPI::Buttons {
+    struct PollSample {
+        PollCursor::Binding &binding;
+        std::vector<Transition> &transitions;
+        double sampled_at = 0.0;
+
+        void record(double time, bool pressed) {
+            if (binding.sampled_at != 0.0 && pressed != binding.pressed) {
+                transitions.push_back({time, pressed});
+            }
+            binding.pressed = pressed;
+        }
+
+        void read(const rawinput::ButtonTiming &history, uint64_t end, double time, bool invert) {
+            // the first poll establishes a baseline without replaying older taps
+            sampled_at = time;
+            if (binding.sampled_at == 0.0) {
+                return;
+            }
+
+            // find the first retained edge strictly after the previous poll
+            auto first = end;
+            while (first > history.oldest() && history.edge(first - 1).time > binding.sampled_at) {
+                --first;
+            }
+
+            // replay in time order so a press and release between polls both survive
+            for (auto i = first; i < end; ++i) {
+                const auto &edge = history.edge(i);
+                record(edge.time, edge.pressed != invert);
+            }
+        }
+    };
+
     static State get_button_state(
         rawinput::RawInputManager *manager,
         Button &button,
         bool check_alts,
-        bool check_modifiers);
+        bool check_modifiers,
+        PollSample *sample = nullptr,
+        const PollContext *context = nullptr);
 
     static bool modifiers_pressed(rawinput::RawInputManager *manager, Button &button);
+
+    // return the state at the report boundary, optionally collecting transitions up to it
+    static State read_button(
+            Button &button,
+            const rawinput::ButtonTiming &timing,
+            PollSample *sample,
+            const PollContext *context) {
+        // keep shared debounce and the last known state current for live readers
+        const bool timed = sample || button.getDebounceDown() > 0.0 || button.getDebounceUp() > 0.0;
+        const double now = timed ? get_performance_seconds() : 0.0;
+        const auto &history = button.readDebounced(timing, now);
+        button.setLastState(history.pressed ? BUTTON_PRESSED : BUTTON_NOT_PRESSED);
+
+        // skip newer edges only for this report. Each edge flips the button once.
+        auto end = history.count;
+        bool pressed = history.pressed;
+        if (context) {
+            while (end > history.oldest() && history.edge(end - 1).time > context->cutoff) {
+                --end;
+                pressed = !pressed;
+            }
+        }
+
+        if (sample) {
+            sample->read(history, end, context ? context->cutoff : now, button.getInvert());
+        }
+        return pressed ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
+    }
 }
 
 bool GameAPI::Buttons::modifiers_pressed(rawinput::RawInputManager *manager, Button &button) {
@@ -101,7 +166,9 @@ GameAPI::Buttons::State GameAPI::Buttons::get_button_state(
         rawinput::RawInputManager *manager,
         Button &_button,
         bool check_alts,
-        bool check_modifiers) {
+        bool check_modifiers,
+        PollSample *sample,
+        const PollContext *context) {
 
     // check override
     if (_button.override_enabled) {
@@ -115,7 +182,7 @@ GameAPI::Buttons::State GameAPI::Buttons::get_button_state(
     std::optional<bool> window_has_focus;
     while (true) {
 
-        // skip bindings whose required modifiers are not held
+        // modifiers are live gates, independent of the gameplay button's report cutoff
         //
         // note that modifiers cannot process MIDI as the logic is written
         // below, since MIDI buttons are event-based (on event, off event, etc)
@@ -193,35 +260,22 @@ GameAPI::Buttons::State GameAPI::Buttons::get_button_state(
         }
 
         // get state if device was marked as updated
-        GameAPI::Buttons::State state = current_button->getLastState();
-        double *last_up = nullptr;
-        double *last_down = nullptr;
+        GameAPI::Buttons::State state;
         if (device) {
 
             // lock device
-            device->mutex->lock();
+            std::lock_guard<std::mutex> lock(*device->mutex);
+            state = current_button->getLastState();
 
             // get vkey
             auto vKey = current_button->getVKey();
+            const rawinput::ButtonTiming *timing = nullptr;
 
             // update state based on device type
             switch (device->type) {
-                case rawinput::MOUSE: {
-                    if (vKey < sizeof(device->mouseInfo->key_states)) {
-                        auto mouse = device->mouseInfo;
-                        state = mouse->key_states[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
-                        last_up = &mouse->key_up[vKey];
-                        last_down = &mouse->key_down[vKey];
-                    }
-                    break;
-                }
+                case rawinput::MOUSE:
                 case rawinput::KEYBOARD: {
-                    if (vKey < sizeof(device->keyboardInfo->key_states)) {
-                        auto kb = device->keyboardInfo;
-                        state = kb->key_states[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
-                        last_up = &kb->key_up[vKey];
-                        last_down = &kb->key_down[vKey];
-                    }
+                    timing = device->button_timing(vKey);
                     break;
                 }
                 case rawinput::HID: {
@@ -229,23 +283,7 @@ GameAPI::Buttons::State GameAPI::Buttons::get_button_state(
                     auto bat = current_button->getAnalogType();
                     switch (bat) {
                         case BAT_NONE: {
-                            auto button_states_it = hid->button_states.begin();
-                            auto button_up_it = hid->button_up.begin();
-                            auto button_down_it = hid->button_down.begin();
-                            while (button_states_it != hid->button_states.end()) {
-                                auto size = button_states_it->size();
-                                if (vKey < size) {
-                                    state = (*button_states_it)[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
-                                    last_up = &(*button_up_it)[vKey];
-                                    last_down = &(*button_down_it)[vKey];
-                                    break;
-                                } else {
-                                    vKey -= size;
-                                    ++button_states_it;
-                                    ++button_up_it;
-                                    ++button_down_it;
-                                }
-                            }
+                            timing = device->button_timing(vKey);
                             break;
                         }
                         case BAT_NEGATIVE:
@@ -477,29 +515,14 @@ GameAPI::Buttons::State GameAPI::Buttons::get_button_state(
                     break;
             }
 
-            // unlock device
-            device->mutex->unlock();
-        }
-
-        // debounce
-        if (state == BUTTON_NOT_PRESSED) {
-            if (last_up) {
-                auto debounce_up = current_button->getDebounceUp();
-                if (debounce_up > 0.0 && get_performance_seconds() - *last_up < debounce_up) {
-                    state = BUTTON_PRESSED;
-                }
+            if (timing) {
+                state = read_button(*current_button, *timing, sample, context);
+            } else {
+                current_button->setLastState(state);
             }
         } else {
-            if (last_down) {
-                auto debounce_down = current_button->getDebounceDown();
-                if (debounce_down > 0.0 && get_performance_seconds() - *last_down < debounce_down) {
-                    state = BUTTON_NOT_PRESSED;
-                }
-            }
+            state = current_button->getLastState();
         }
-
-        // set last state
-        current_button->setLastState(state);
 
         // invert
         if (current_button->getInvert()) {
@@ -529,6 +552,70 @@ Buttons::State Buttons::getState(rawinput::RawInputManager *manager, Button &but
     return get_button_state(manager, button, check_alts, true);
 }
 
+Buttons::State Buttons::getState(rawinput::RawInputManager *manager, Button &button, const PollContext *context) {
+    return get_button_state(manager, button, true, true, nullptr, context);
+}
+
+Buttons::State Buttons::getState(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button,
+        const PollContext *context) {
+    if (!manager) {
+        return button.getLastState();
+    }
+    return getState(manager.get(), button, context);
+}
+
+// alternatives are OR'd: only crossing between zero and one or more held bindings matters
+static void merge_transitions(std::vector<Buttons::Transition> &events, int held) {
+    std::sort(events.begin(), events.end(), [](const auto &a, const auto &b) {
+        return a.time < b.time;
+    });
+    size_t written = 0;
+    for (size_t i = 0; i < events.size();) {
+        const double time = events[i].time;
+        const bool before = held > 0;
+        do {
+            held += events[i].pressed ? 1 : -1;
+            ++i;
+        } while (i < events.size() && events[i].time == time);
+        if (before != (held > 0)) {
+            events[written++] = {time, held > 0};
+        }
+    }
+    events.resize(written);
+}
+
+Buttons::State Buttons::poll(rawinput::RawInputManager *manager, Button &button, PollCursor &cursor,
+        const PollContext *context) {
+    auto &alternatives = button.getAlternatives();
+    const size_t binding_count = 1 + alternatives.size();
+    cursor.transitions.clear();
+    if (cursor.bindings.size() != binding_count) {
+        cursor.bindings.assign(binding_count, {});
+    }
+
+    // read every binding, even when a different binding is held
+    bool pressed = false;
+    int held = 0;
+    for (size_t i = 0; i < cursor.bindings.size(); ++i) {
+        auto &binding = i == 0 ? button : alternatives[i - 1];
+        auto &previous = cursor.bindings[i];
+        held += previous.pressed;
+        PollSample sample {previous, cursor.transitions};
+        const bool down = (i == 0 || !button.override_enabled) &&
+                get_button_state(manager, binding, false, true, &sample, context) == BUTTON_PRESSED;
+        pressed |= down;
+
+        // untimed sources and live gates change at observation
+        const double now = sample.sampled_at != 0.0 ? sample.sampled_at : get_performance_seconds();
+        sample.record(now, down);
+        previous.sampled_at = now;
+    }
+    if (!cursor.transitions.empty()) {
+        merge_transitions(cursor.transitions, held);
+    }
+    return pressed ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
+}
+
 Buttons::State Buttons::getState(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button, bool check_alts) {
     if (manager) {
         return getState(manager.get(), button, check_alts);
@@ -537,7 +624,8 @@ Buttons::State Buttons::getState(std::unique_ptr<rawinput::RawInputManager> &man
     }
 }
 
-static float getVelocityHelper(rawinput::RawInputManager *manager, Button &button) {
+static float getVelocityHelper(rawinput::RawInputManager *manager, Button &button,
+        const Buttons::PollContext *context) {
 
     // check override
     if (button.override_enabled) {
@@ -545,7 +633,7 @@ static float getVelocityHelper(rawinput::RawInputManager *manager, Button &butto
     }
 
     // get button state
-    const auto button_state = Buttons::getState(manager, button, false);
+    const auto button_state = Buttons::get_button_state(manager, button, false, true, nullptr, context);
 
     // naive bindings report their digital state as full or zero velocity
     if (button.isNaive()) {
@@ -644,14 +732,15 @@ static float getVelocityHelper(rawinput::RawInputManager *manager, Button &butto
     return velocity;
 }
 
-float GameAPI::Buttons::getVelocity(rawinput::RawInputManager *manager, Button &button) {
+float GameAPI::Buttons::getVelocity(rawinput::RawInputManager *manager, Button &button,
+        const PollContext *context) {
 
     // get button velocity
-    auto velocity = getVelocityHelper(manager, button);
+    auto velocity = getVelocityHelper(manager, button, context);
 
     // check alternatives
     for (auto &alternative : button.getAlternatives()) {
-        auto alt_velocity = getVelocityHelper(manager, alternative);
+        auto alt_velocity = getVelocityHelper(manager, alternative, context);
         if (alt_velocity > velocity) {
             velocity = alt_velocity;
         }
@@ -661,18 +750,48 @@ float GameAPI::Buttons::getVelocity(rawinput::RawInputManager *manager, Button &
     return velocity;
 }
 
-float Buttons::getVelocity(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button) {
+float Buttons::getVelocity(std::unique_ptr<rawinput::RawInputManager> &manager, Button &button,
+        const PollContext *context) {
     if (manager) {
-        return getVelocity(manager.get(), button);
+        return getVelocity(manager.get(), button, context);
     } else {
         return button.getLastVelocity();
     }
 }
 
-float GameAPI::Analogs::getState(rawinput::RawInputManager *manager, rawinput::Device *device, Analog &analog) {
+static float apply_hid_circular_multiplier(
+        const rawinput::DeviceHIDInfo &hid, Analog &analog, float value) {
+    const auto index = analog.getIndex();
+    const auto multiplier = analog.getMultiplier();
+    if (multiplier <= 1 || index >= hid.value_caps_list.size() ||
+            index >= hid.value_states_raw.size()) {
+        return analog.applyMultiplier(value);
+    }
+
+    const auto &caps = hid.value_caps_list[index];
+    const int64_t raw = hid.value_states_raw[index];
+    if (caps.LogicalMax <= caps.LogicalMin || raw < caps.LogicalMin || raw > caps.LogicalMax) {
+        return analog.applyMultiplier(value);
+    }
+
+    // HID normalizes by max - min, but both endpoints are distinct encoder positions.
+    // multiply before normalizing: at 2x on a 0..255 axis, position 128 should
+    // wrap to 0 (256 % 256), not 1 (256 % 255).
+    const auto positions = static_cast<int64_t>(caps.LogicalMax) - caps.LogicalMin + 1;
+    const auto position = analog.getInvert() ? caps.LogicalMax - raw : raw - caps.LogicalMin;
+    const auto scaled = (position * multiplier) % positions;
+
+    // zero stays at zero, with one full step between the last position and the wrap
+    return static_cast<float>(static_cast<double>(scaled) / positions);
+}
+
+static float read_analog_device(rawinput::RawInputManager *manager, rawinput::Device *device,
+        Analog &analog, float fallback) {
+    using Analogs::AnalogType;
+
     float value = 0.5f;
     if (!device) {
-        return value;
+        return fallback;
     }
 
     auto index = analog.getIndex();
@@ -681,6 +800,9 @@ float GameAPI::Analogs::getState(rawinput::RawInputManager *manager, rawinput::D
 
     // get value from device
     switch (device->type) {
+        case rawinput::DESTROYED:
+            value = fallback;
+            break;
         case rawinput::MOUSE: {
 
             // check for focus
@@ -754,7 +876,7 @@ float GameAPI::Analogs::getState(rawinput::RawInputManager *manager, rawinput::D
 
                 } else {
                     // integer multiplier
-                    value = analog.applyMultiplier(value);
+                    value = apply_hid_circular_multiplier(*device->hidInfo, analog, value);
 
                     // smoothing/sensitivity
                     if (analog.getSmoothing() || analog.isSensitivitySet()) {
@@ -954,7 +1076,7 @@ void GameAPI::Analogs::sortAnalogsWithType(
     }
 }
 
-float GameAPI::Analogs::getState(rawinput::RawInputManager *manager, Analog &analog) {
+static float read_analog_state(rawinput::RawInputManager *manager, Analog &analog, std::optional<float> fallback) {
 
     // check override
     if (analog.override_enabled) {
@@ -963,17 +1085,25 @@ float GameAPI::Analogs::getState(rawinput::RawInputManager *manager, Analog &ana
 
     // get device
     auto &devid = analog.getDeviceIdentifier();
-    auto device = manager->devices_get(devid, false); // TODO: fix to update only
+    auto device = manager ? manager->devices_get(devid, false) : nullptr;
 
-    // return last state if device wasn't updated
+    // preserve the last reading unless the caller requires a specific idle value
     if (!device) {
-        return analog.getLastState();
+        return fallback.value_or(analog.getLastState());
     }
 
-    float state = getState(manager, device, analog);
+    float state = read_analog_device(manager, device, analog, fallback.value_or(0.5f));
     analog.setLastState(state);
 
     return state;
+}
+
+float Analogs::getState(rawinput::RawInputManager *manager, rawinput::Device *device, Analog &analog) {
+    return read_analog_device(manager, device, analog, 0.5f);
+}
+
+float Analogs::getState(rawinput::RawInputManager *manager, Analog &analog) {
+    return read_analog_state(manager, analog, std::nullopt);
 }
 
 float Analogs::getState(std::unique_ptr<rawinput::RawInputManager> &manager, Analog &analog) {
@@ -982,6 +1112,10 @@ float Analogs::getState(std::unique_ptr<rawinput::RawInputManager> &manager, Ana
     } else {
         return analog.getLastState();
     }
+}
+
+float Analogs::getStateOr(std::unique_ptr<rawinput::RawInputManager> &manager, Analog &analog, float fallback) {
+    return read_analog_state(manager.get(), analog, fallback);
 }
 
 std::vector<Light> GameAPI::Lights::getLights(const std::string &game_name) {
