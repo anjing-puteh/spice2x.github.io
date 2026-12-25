@@ -155,7 +155,7 @@ endif()
 
 if(NOT MSVC)
     # release flags
-    if(CMAKE_BUILD_TYPE MATCHES "Release")
+    if(CMAKE_BUILD_TYPE MATCHES "Release|RelWithDebInfo")
 
         # hide ident strings
         set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fno-ident -ffunction-sections -fdata-sections")
@@ -172,10 +172,6 @@ if(NOT MSVC)
         set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fvisibility=hidden")
         set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -fvisibility=hidden -fvisibility-inlines-hidden")
 
-        # remove symbol table and relocation information
-        set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -s")
-        set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -s")
-
         # performance
         set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O2 -pipe")
         set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O2 -pipe")
@@ -191,30 +187,15 @@ if(NOT MSVC)
         # file prefix map for relative working directory
         set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -ffile-prefix-map=\"${CMAKE_SOURCE_DIR}=.\"")
         set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -ffile-prefix-map=\"${CMAKE_SOURCE_DIR}=.\"")
-    endif()
 
-    # release with debug info flags
-    if(CMAKE_BUILD_TYPE MATCHES "RelWithDebInfo")
-
-        # hide ident strings
-        set(CMAKE_C_FLAGS_RELWITHDEBINFO "-fno-ident -ffunction-sections -fdata-sections")
-        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-fno-ident -ffunction-sections -fdata-sections")
-
-        # linker fix to load below 4GB
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections,--disable-dynamicbase,--image-base=0x400000,--enable-stdcall-fixup")
-        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections,--disable-dynamicbase,--image-base=0x400000,--enable-stdcall-fixup")
-
-        # set visibility to hidden
-        set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -fvisibility=hidden")
-        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -fvisibility=hidden -fvisibility-inlines-hidden")
-
-        # generate dwarf
-        set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -gdwarf")
-        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -gdwarf")
-
-        # ensure frame pointers are enabled
-        set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -fno-omit-frame-pointer")
-        set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -fno-omit-frame-pointer")
+        # keep DWARF for cv2pdb, strip only regular releases
+        if(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+            set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELEASE} -gdwarf")
+            set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELEASE} -gdwarf")
+        else()
+            set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -s")
+            set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -s")
+        endif()
     endif()
 
     # debug flags
@@ -313,8 +294,9 @@ endif()
 set_source_files_properties(external/fpng/fpng.cpp PROPERTIES
         COMPILE_DEFINITIONS "FPNG_NO_SSE=1")
 if(NOT MSVC)
+    # fpng's debug assertions compare an unsigned bit count against zero
     set_source_files_properties(external/fpng/fpng.cpp PROPERTIES
-            COMPILE_OPTIONS "-fno-strict-aliasing")
+            COMPILE_OPTIONS "-fno-strict-aliasing;$<$<CONFIG:Debug>:-Wno-type-limits>")
 endif()
 
 # set link time optimizations (disabled for Debug builds for speed, disabled
@@ -474,6 +456,7 @@ set(SOURCE_FILES ${SOURCE_FILES}
         games/iidx/ezusb.cpp
         games/iidx/legacy_camera.cpp
         games/iidx/local_camera.cpp
+        games/iidx/local_recording.cpp
         games/iidx/camera.cpp
         games/iidx/mf_wrappers.cpp
         games/sdvx/bi2x_hook.cpp
@@ -734,6 +717,8 @@ set(SOURCE_FILES ${SOURCE_FILES}
         rawinput/smxdedicab.h
         rawinput/xinput.cpp
         rawinput/xinput.h
+        rawinput/wine_buttons.cpp
+        rawinput/wine_buttons.h
 
         # reader
         reader/reader.cpp
@@ -829,7 +814,6 @@ add_library(spicetools_spice_objs OBJECT ${SOURCE_FILES})
 target_link_libraries(spicetools_spice_objs
         PUBLIC d3d9 ws2_32 version comctl32 shlwapi iphlpapi hid secur32 setupapi psapi winmm winhttp
         PRIVATE fmt::fmt discord-rpc imgui hash-library minhook wslay imm32 dwmapi CpuFeatures::cpu_features spice_jpeg spice_x264)
-target_link_libraries(spicetools_spice_objs PUBLIC winscard)
 
 if(NOT MSVC)
     set_target_properties(spicetools_spice_objs PROPERTIES COMPILE_FLAGS "-m32")
@@ -861,22 +845,6 @@ IF(NOT MSVC)
     set_target_properties(spicetools_spice_laa PROPERTIES LINK_FLAGS "-m32 -Wl,--large-address-aware")
 endif()
 
-# spice_linux.exe
-###########
-
-set(RESOURCE_FILES build/manifest.manifest build/manifest.rc build/icon.rc cfg/Win32D.rc)
-add_executable(spicetools_spice_linux ${SOURCE_FILES} ${RESOURCE_FILES})
-target_link_libraries(spicetools_spice_linux
-        PUBLIC d3d9 ws2_32 version comctl32 shlwapi iphlpapi hid secur32 setupapi psapi winmm winhttp
-        PRIVATE fmt::fmt discord-rpc imgui hash-library minhook wslay imm32 dwmapi CpuFeatures::cpu_features spice_jpeg spice_x264)
-set_target_properties(spicetools_spice_linux PROPERTIES PREFIX "")
-set_target_properties(spicetools_spice_linux PROPERTIES OUTPUT_NAME "spice_linux")
-target_compile_definitions(spicetools_spice_linux PRIVATE NO_SCARD=1 PRIVATE SPICE_LINUX=1)
-
-IF(NOT MSVC)
-    set_target_properties(spicetools_spice_linux PROPERTIES COMPILE_FLAGS "-m32" LINK_FLAGS "-m32")
-endif()
-
 # spice64.exe
 #############
 
@@ -887,7 +855,6 @@ add_executable(spicetools_spice64 ${SOURCE_FILES} ${RESOURCE_FILES})
 target_link_libraries(spicetools_spice64
         PUBLIC d3d9 ws2_32 version comctl32 shlwapi iphlpapi hid secur32 setupapi psapi winmm winhttp mfuuid strmiids dxva2
         PRIVATE fmt::fmt discord-rpc imgui hash-library minhook wslay imm32 dwmapi CpuFeatures::cpu_features spice_jpeg spice_x264)
-target_link_libraries(spicetools_spice64 PUBLIC winscard)
 set_target_properties(spicetools_spice64 PROPERTIES PREFIX "")
 set_target_properties(spicetools_spice64 PROPERTIES OUTPUT_NAME "spice64")
 target_compile_definitions(spicetools_spice64 PRIVATE SPICE64=1)
@@ -900,63 +867,18 @@ IF(NOT MSVC)
     set_target_properties(spicetools_spice64 PROPERTIES COMPILE_FLAGS "-m64" LINK_FLAGS "-m64")
 endif()
 
-# spice64_linux.exe
-#############
-
-set(RESOURCE_FILES build/manifest.manifest build/manifest64.rc build/icon.rc cfg/Win32D.rc)
-add_executable(spicetools_spice64_linux ${SOURCE_FILES} ${RESOURCE_FILES})
-
-# do NOT link against: mf, mfplat, mfreadwrite; otherwise unity games will break
-target_link_libraries(spicetools_spice64_linux
-        PUBLIC d3d9 ws2_32 version comctl32 shlwapi iphlpapi hid secur32 setupapi psapi winmm winhttp mfuuid strmiids dxva2
-        PRIVATE fmt::fmt discord-rpc imgui hash-library minhook wslay imm32 dwmapi CpuFeatures::cpu_features spice_jpeg spice_x264)
-set_target_properties(spicetools_spice64_linux PROPERTIES PREFIX "")
-set_target_properties(spicetools_spice64_linux PROPERTIES OUTPUT_NAME "spice64_linux")
-target_compile_definitions(spicetools_spice64_linux PRIVATE SPICE64=1)
-target_compile_definitions(spicetools_spice64_linux PRIVATE NO_SCARD=1 PRIVATE SPICE_LINUX=1)
-# spice64_linux is never built under the WinXP toolchain, so dx11 is always on.
-target_link_libraries(spicetools_spice64_linux PUBLIC d3d11 dxgi)
-target_compile_definitions(spicetools_spice64_linux PRIVATE SPICE_D3D11=1)
-
-IF(NOT MSVC)
-    set_target_properties(spicetools_spice64_linux PROPERTIES COMPILE_FLAGS "-m64" LINK_FLAGS "-m64")
-endif()
-
 # spicecfg.exe
 ##############
 
-set(SOURCE_FILES ${SOURCE_FILES} launcher/options.h launcher/options.cpp)
-set(RESOURCE_FILES cfg/manifest.manifest cfg/manifest.rc cfg/icon.rc cfg/Win32D.rc)
-add_executable(spicetools_cfg WIN32 ${SOURCE_FILES} ${RESOURCE_FILES})
-# the configurator serves neither the API nor the video stream, so it needs no codecs
-target_link_libraries(spicetools_cfg
-        PUBLIC d3d9 ws2_32 version comctl32 shlwapi iphlpapi hid secur32 setupapi psapi winmm winhttp strmiids
-        PRIVATE fmt::fmt discord-rpc imgui hash-library minhook wslay imm32 dwmapi CpuFeatures::cpu_features)
-target_link_libraries(spicetools_cfg PUBLIC winscard)
+# one XP-compatible GUI launcher for all 32-bit spice.exe variants
+add_executable(spicetools_cfg WIN32 cfg/launcher.cpp cfg/manifest.manifest cfg/manifest.rc cfg/icon.rc)
+add_dependencies(spicetools_cfg spicetools_spice)
+target_link_libraries(spicetools_cfg PRIVATE shlwapi)
 set_target_properties(spicetools_cfg PROPERTIES PREFIX "")
 set_target_properties(spicetools_cfg PROPERTIES OUTPUT_NAME "spicecfg")
-target_compile_definitions(spicetools_cfg PRIVATE SPICETOOLS_SPICECFG_STANDALONE=1)
 
 if(NOT MSVC)
     set_target_properties(spicetools_cfg PROPERTIES COMPILE_FLAGS "-m32" LINK_FLAGS "-m32")
-endif()
-
-# spicecfg_linux.exe
-##############
-
-set(SOURCE_FILES ${SOURCE_FILES} launcher/options.h launcher/options.cpp)
-set(RESOURCE_FILES cfg/manifest.manifest cfg/manifest.rc cfg/icon.rc cfg/Win32D.rc)
-add_executable(spicetools_cfg_linux WIN32 ${SOURCE_FILES} ${RESOURCE_FILES})
-target_link_libraries(spicetools_cfg_linux
-        PUBLIC d3d9 ws2_32 version comctl32 shlwapi iphlpapi hid secur32 setupapi psapi winmm winhttp strmiids
-        PRIVATE fmt::fmt discord-rpc imgui hash-library minhook wslay imm32 dwmapi CpuFeatures::cpu_features)
-set_target_properties(spicetools_cfg_linux PROPERTIES PREFIX "")
-set_target_properties(spicetools_cfg_linux PROPERTIES OUTPUT_NAME "spicecfg_linux")
-target_compile_definitions(spicetools_cfg_linux PRIVATE SPICETOOLS_SPICECFG_STANDALONE=1)
-target_compile_definitions(spicetools_cfg_linux PRIVATE NO_SCARD=1 PRIVATE SPICE_LINUX=1)
-
-if(NOT MSVC)
-    set_target_properties(spicetools_cfg_linux PROPERTIES COMPILE_FLAGS "-m32" LINK_FLAGS "-m32")
 endif()
 
 # stubs
@@ -964,7 +886,7 @@ endif()
 
 # kbt.dll
 set(SOURCE_FILES stubs/stubs.cpp)
-add_library(spicetools_stubs_kbt SHARED ${SOURCE_FILES} stubs/stubs.def)
+add_library(spicetools_stubs_kbt SHARED EXCLUDE_FROM_ALL ${SOURCE_FILES} stubs/stubs.def)
 target_link_libraries(spicetools_stubs_kbt PRIVATE fmt::fmt)
 set_target_properties(spicetools_stubs_kbt PROPERTIES PREFIX "")
 set_target_properties(spicetools_stubs_kbt PROPERTIES OUTPUT_NAME "kbt")
@@ -975,7 +897,7 @@ if(NOT MSVC)
 endif()
 
 # kbt.dll 64bit
-add_library(spicetools_stubs_kbt64 SHARED ${SOURCE_FILES} stubs/stubs.def)
+add_library(spicetools_stubs_kbt64 SHARED EXCLUDE_FROM_ALL ${SOURCE_FILES} stubs/stubs.def)
 target_link_libraries(spicetools_stubs_kbt64 PRIVATE fmt::fmt)
 set_target_properties(spicetools_stubs_kbt64 PROPERTIES PREFIX "")
 set_target_properties(spicetools_stubs_kbt64 PROPERTIES OUTPUT_NAME "kbt")
@@ -987,7 +909,7 @@ endif()
 
 # kld.dll
 set(SOURCE_FILES stubs/stubs.cpp)
-add_library(spicetools_stubs_kld SHARED ${SOURCE_FILES} stubs/stubs.def)
+add_library(spicetools_stubs_kld SHARED EXCLUDE_FROM_ALL ${SOURCE_FILES} stubs/stubs.def)
 target_link_libraries(spicetools_stubs_kld PRIVATE fmt::fmt)
 set_target_properties(spicetools_stubs_kld PROPERTIES PREFIX "")
 set_target_properties(spicetools_stubs_kld PROPERTIES OUTPUT_NAME "kld")
@@ -998,7 +920,7 @@ if(NOT MSVC)
 endif()
 
 # kld.dll 64bit
-add_library(spicetools_stubs_kld64 SHARED ${SOURCE_FILES} stubs/stubs.def)
+add_library(spicetools_stubs_kld64 SHARED EXCLUDE_FROM_ALL ${SOURCE_FILES} stubs/stubs.def)
 target_link_libraries(spicetools_stubs_kld64 PRIVATE fmt::fmt)
 set_target_properties(spicetools_stubs_kld64 PROPERTIES PREFIX "")
 set_target_properties(spicetools_stubs_kld64 PROPERTIES OUTPUT_NAME "kld")
@@ -1093,20 +1015,15 @@ endif()
 # output directories
 ####################
 
-# output config
-set_target_properties(spicetools_cfg spicetools_cfg_linux
-        PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/spicetools")
-
 # output 32bit
-set_target_properties(spicetools_spice spicetools_spice_laa spicetools_spice_linux spicetools_stubs_kbt spicetools_stubs_kld spicetools_stubs_cpusbxpkm spicetools_sdk_sample_v0_flat_c_32
+set_target_properties(spicetools_spice spicetools_spice_laa spicetools_cfg spicetools_stubs_kbt spicetools_stubs_kld spicetools_stubs_cpusbxpkm spicetools_sdk_sample_v0_flat_c_32
         PROPERTIES
         ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/archive32"
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/spicetools/32"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/spicetools/32")
 
 # output 64bit
-set_target_properties(spicetools_spice64 spicetools_spice64_linux spicetools_stubs_kbt64 spicetools_stubs_kld64 spicetools_stubs_nvcuda spicetools_stubs_nvcuvid spicetools_stubs_nvEncodeAPI64 spicetools_sdk_sample_v0_flat_c_64 spicetools_sdk_sample_v0_cpp_64
+set_target_properties(spicetools_spice64 spicetools_stubs_kbt64 spicetools_stubs_kld64 spicetools_stubs_nvcuda spicetools_stubs_nvcuvid spicetools_stubs_nvEncodeAPI64 spicetools_sdk_sample_v0_flat_c_64 spicetools_sdk_sample_v0_cpp_64
         PROPERTIES
         ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/archive64"
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/spicetools/64"

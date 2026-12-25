@@ -40,7 +40,8 @@ static constexpr launcher::OptionsStruct<OptionDefinition> OPTION_DEFINITIONS = 
         .title = "Open Configurator",
         .name = "cfg",
         .desc = "Opens configuration window. This can only be launched via the command line "
-            "(spice -cfg or spice64 -cfg) or just launch spicecfg.exe.",
+            "(spice -cfg or spice64 -cfg) or via spicecfg.exe, which starts spice.exe "
+            "from the same folder.",
         .type = OptionType::Bool,
         .hidden = true,
         .disabled = true,
@@ -3043,6 +3044,15 @@ static constexpr launcher::OptionsStruct<OptionDefinition> OPTION_DEFINITIONS = 
         .game_name = "Beatmania IIDX",
         .category = OptionCategory::AdvancedGameOptions,
     },
+    .IIDXRecLocal{
+        .title = "IIDX Recording Local Save (EXPERIMENTAL)",
+        .name = "iidxreclocal",
+        .desc = "Save a copy of each TDJ Play Record MP4 in the recordings folder. "
+            "This still requires a server that supports uploads, and videos will upload as before.",
+        .type = OptionType::Bool,
+        .game_name = "Beatmania IIDX",
+        .category = OptionCategory::AdvancedGameOptions,
+    },
     .IIDXRecDisable{
         .title = "IIDX Recording Force Disable",
         .name = "iidxnorec",
@@ -3200,6 +3210,40 @@ static constexpr launcher::OptionsStruct<OptionDefinition> OPTION_DEFINITIONS = 
         .desc = "Keep windowed subscreen on top.",
         .type = OptionType::Bool,
         .game_name = "Sound Voltex",
+        .category = OptionCategory::GameWindowedSettings,
+    },
+    .PopnWindowedSubscreenSize{
+        .title = "Pop'n Windowed Subscreen Size",
+        .name = "popnwsubsize",
+        .desc = "Size of the PikaPika subscreen window. Defaults to the game's native size.",
+        .type = OptionType::Text,
+        .setting_name = "1280,720",
+        .game_name = "Pop'n Music",
+        .category = OptionCategory::GameWindowedSettings,
+    },
+    .PopnWindowedSubscreenPosition{
+        .title = "Pop'n Windowed Subscreen Position",
+        .name = "popnwsubpos",
+        .desc = "Initial position of the PikaPika subscreen window. Defaults to (0,0).",
+        .type = OptionType::Text,
+        .setting_name = "0,0",
+        .game_name = "Pop'n Music",
+        .category = OptionCategory::GameWindowedSettings,
+    },
+    .PopnWindowedSubscreenBorderless{
+        .title = "Pop'n Windowed Subscreen Borderless",
+        .name = "popnwsubborderless",
+        .desc = "Remove window decoration from windowed subscreen.",
+        .type = OptionType::Bool,
+        .game_name = "Pop'n Music",
+        .category = OptionCategory::GameWindowedSettings,
+    },
+    .PopnWindowedSubscreenAlwaysOnTop{
+        .title = "Pop'n Windowed Subscreen Always On Top",
+        .name = "popnwsubtop",
+        .desc = "Keep windowed subscreen on top.",
+        .type = OptionType::Bool,
+        .game_name = "Pop'n Music",
         .category = OptionCategory::GameWindowedSettings,
     },
     .LovePlusCamEnable{
@@ -3539,7 +3583,20 @@ static std::optional<std::string_view> match_flag(const OptionDefinition &defini
     return std::nullopt;
 }
 
-std::unique_ptr<launcher::Options> launcher::parse_options(int argc, char *argv[]) {
+bool launcher::has_flag(int argc, char *argv[], const OptionDefinition &definition) {
+    for (int i = 1; i < argc; ++i) {
+        if (match_flag(definition, argv[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool launcher::is_configurator(int argc, char *argv[]) {
+    return has_flag(argc, argv, OPTION_DEFINITIONS.OpenConfigurator);
+}
+
+std::unique_ptr<launcher::Options> launcher::parse_options(int argc, char *argv[], bool configurator) {
 
     auto options = std::make_unique<Options>();
 
@@ -3551,6 +3608,11 @@ std::unique_ptr<launcher::Options> launcher::parse_options(int argc, char *argv[
             const auto alias = match_flag(definition, argv[i]);
             if (!alias) {
                 continue;
+            }
+
+            if (configurator && definition.type != OptionType::Bool && i + 1 >= argc) {
+                log_warning("options", "ignoring missing parameter for -{}", *alias);
+                break;
             }
 
             switch (definition.type) {
@@ -3565,7 +3627,9 @@ std::unique_ptr<launcher::Options> launcher::parse_options(int argc, char *argv[
                         // validate it is an integer
                         char *p;
                         strtol(argv[i], &p, 10);
-                        if (*p) {
+                        if (*p && configurator) {
+                            log_warning("options", "ignoring invalid integer for -{}", *alias);
+                        } else if (*p) {
                             log_fatal("options", "parameter for -{} is not a number: {}", *alias, argv[i]);
                         } else {
                             option.value_add(argv[i]);
@@ -3581,7 +3645,11 @@ std::unique_ptr<launcher::Options> launcher::parse_options(int argc, char *argv[
                         try {
                             auto _ = std::stoull(argv[i], nullptr, 16);
                             option.value_add(argv[i]);
-                        } catch (const std::exception &ex) {
+                        } catch (const std::logic_error &) {
+                            if (configurator) {
+                                log_warning("options", "ignoring invalid hex number for -{}", *alias);
+                                continue;
+                            }
                             log_fatal("options", "parameter for -{} is not a hex number: {}", *alias, argv[i]);
                         }
                     }
@@ -3840,6 +3908,9 @@ launcher::GameVersion launcher::detect_gameversion(const std::string &ea3_user, 
         // Open the file and read it into a vector
         std::ifstream ifs(ea3_path.c_str(), std::ios::in | std::ios::binary | std::ios::ate);
         std::ifstream::pos_type fsize = ifs.tellg();
+        if (fsize <= 0) {
+            return detect_gameversion_ident(bootstrap_user);
+        }
         ifs.seekg(0, std::ios::beg);
         std::vector<char> bytes(fsize);
         ifs.read(&bytes[0], fsize);
@@ -3851,6 +3922,9 @@ launcher::GameVersion launcher::detect_gameversion(const std::string &ea3_user, 
         size_t pos = 0;
         while (true) {
             pos = xml_str.find_first_of("<", pos);
+            if (pos == std::string::npos) {
+                return detect_gameversion_ident(bootstrap_user);
+            }
             if (xml_str[pos + 1] == '?' || // <?xml...
                 xml_str[pos + 1] == '!') { // <!DOCTYPE... or [<!ENTITY...
                 // Skip this line

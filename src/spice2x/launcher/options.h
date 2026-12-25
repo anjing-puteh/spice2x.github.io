@@ -312,6 +312,7 @@ namespace launcher {
         T spice2x_EnableSMXStage;
         T spice2x_EnableSMXDedicab;
         T IIDXRecQuality;
+        T IIDXRecLocal;
         T IIDXRecDisable;
         T MidiAlgoVer;
         T MidiNoteSustain;
@@ -325,6 +326,10 @@ namespace launcher {
         T SDVXWindowedSubscreenPosition;
         T SDVXWindowedSubscreenBorderless;
         T SDVXWindowedSubscreenAlwaysOnTop;
+        T PopnWindowedSubscreenSize;
+        T PopnWindowedSubscreenPosition;
+        T PopnWindowedSubscreenBorderless;
+        T PopnWindowedSubscreenAlwaysOnTop;
         T LovePlusCamEnable;
         T LovePlusPrinterOutputPath;
         T LovePlusPrinterOutputClear;
@@ -393,7 +398,9 @@ namespace launcher {
 
     std::span<const OptionCategory> get_categories(Options::OptionsCategory group);
     std::span<const QuickSettingCategory> get_quick_setting_categories();
-    std::unique_ptr<Options> parse_options(int argc, char *argv[]);
+    bool has_flag(int argc, char *argv[], const OptionDefinition &definition);
+    bool is_configurator(int argc, char *argv[]);
+    std::unique_ptr<Options> parse_options(int argc, char *argv[], bool configurator);
     std::unique_ptr<Options> merge_options(const Options &options, const Options &overrides);
 
     struct GameVersion {
