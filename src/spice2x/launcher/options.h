@@ -86,6 +86,7 @@ namespace launcher {
         T spice2x_IIDXLEDPos;
         T IIDXLEDBorderless;
         T IIDXNoDxva2;
+        T IIDXRealtekVEFX;
         T LoadSoundVoltexModule;
         T SDVXForce720p;
         T SDVXPrinterEmulation;
@@ -221,6 +222,7 @@ namespace launcher {
         T DownmixAudioToStereo;
         T VolumeBoost;
         T AudioResample;
+        T AudioBufferSizeUnits;
         T AudioExclusiveBuffer;
         T AsioBufferSize;
         T AsioDownmixToStereo;

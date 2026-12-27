@@ -1,13 +1,16 @@
 #include "rawinput.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdarg>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -18,6 +21,7 @@
 
 #include "util/logging.h"
 #include "external/robin_hood.h"
+#include "util/sysutils.h"
 #include "util/time.h"
 #include "util/utils.h"
 
@@ -51,6 +55,56 @@ namespace rawinput {
     // the price we pay for making spice overlay consume from raw input
     // making focus detection a nightmare
     bool OS_WINDOW_ACTIVE = false;
+
+    // Wine merges the input of all keyboards into one raw input device, and does the same for
+    // mice. both have a fixed handle, but Wine reports the path of whichever HID device it lists
+    // first, which can be a game controller that also has a keyboard interface
+    struct WineSharedDevice {
+        uintptr_t handle;
+        const char *guid_suffix;
+        const char *name;
+        const char *desc;
+    };
+
+    static constexpr std::array<WineSharedDevice, 2> WINE_SHARED_DEVICES {{
+        {
+            1,
+            "#{378DE44C-56EF-11D1-BC8C-00A0C91405DD}",
+            R"(\\?\WINE_MOUSE)",
+            "WINE Mouse",
+        },
+        {
+            2,
+            "#{884B96C3-56EF-11D1-BC8C-00A0C91405DD}",
+            R"(\\?\WINE_KEYBOARD)",
+            "WINE Keyboard",
+        },
+    }};
+
+    // finds the shared device that a keyboard or mouse path belongs to; always null on Windows
+    static const WineSharedDevice *wine_shared_device(const std::string &device_name) {
+        if (!sysutils::is_wine()) {
+            return nullptr;
+        }
+        for (const auto &shared : WINE_SHARED_DEVICES) {
+            if (_stricmp(device_name.c_str(), shared.name) == 0) {
+                return &shared;
+            }
+            const auto guid_length = strlen(shared.guid_suffix);
+            if (device_name.length() > guid_length &&
+                _stricmp(device_name.c_str() + device_name.length() - guid_length, shared.guid_suffix) == 0) {
+                return &shared;
+            }
+        }
+        return nullptr;
+    }
+
+    // Wine changes the case of parts of the path in the raw input device list, but not in hotplug
+    // notifications
+    static bool hotplug_name_matches(const std::string &hotplug_name, const std::string &device_name) {
+        return hotplug_name == device_name ||
+            (sysutils::is_wine() && _stricmp(hotplug_name.c_str(), device_name.c_str()) == 0);
+    }
 
     static USAGE hid_value_usage(const HIDP_VALUE_CAPS &caps) {
         return caps.IsRange ? caps.Range.UsageMin : caps.NotRange.Usage;
@@ -498,7 +552,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(const std::string &device_
     for (auto &device : device_list) {
         if (device_name.length() == 0) {
             devices_scan_rawinput(&device, false);
-        } else if (device_name == rawinput::RawInputManager::rawinput_get_device_name(device.hDevice)) {
+        } else if (hotplug_name_matches(device_name, rawinput_get_device_name(device.hDevice))) {
             log_info("rawinput", "scanning device: {}", device_name);
             devices_scan_rawinput(&device, true);
         }
@@ -1050,6 +1104,30 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
                 }
             }
 
+            std::vector<HIDOutputReportGroup> output_report_groups;
+            std::map<UCHAR, size_t> output_report_group_indices;
+            auto get_output_report_group = [&](UCHAR report_id) -> HIDOutputReportGroup & {
+                auto [it, inserted] = output_report_group_indices.try_emplace(
+                        report_id,
+                        output_report_groups.size());
+                if (inserted) {
+                    output_report_groups.emplace_back(HIDOutputReportGroup {
+                        .report_id = report_id,
+                        .button_cap_indices = {},
+                        .value_cap_indices = {},
+                    });
+                }
+                return output_report_groups[it->second];
+            };
+            for (size_t i = 0; i < button_output_caps_list.size(); i++) {
+                get_output_report_group(button_output_caps_list[i].ReportID)
+                        .button_cap_indices.push_back(i);
+            }
+            for (size_t i = 0; i < value_output_caps_list.size(); i++) {
+                get_output_report_group(value_output_caps_list[i].ReportID)
+                        .value_cap_indices.push_back(i);
+            }
+
             // generate HID info
             new_device.hidInfo = new DeviceHIDInfo();
             new_device.hidInfo->handle = hid_handle;
@@ -1073,6 +1151,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             new_device.hidInfo->button_report_states = std::move(button_report_states);
             new_device.hidInfo->button_output_states = std::move(button_output_states);
             new_device.hidInfo->button_input_groups = std::move(button_input_groups);
+            new_device.hidInfo->output_report_groups = std::move(output_report_groups);
             new_device.hidInfo->output_report.resize(caps.OutputReportByteLength);
             size_t max_button_output_count = 0;
             for (const auto &button_output_state : new_device.hidInfo->button_output_states) {
@@ -1081,7 +1160,6 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
                 }
             }
             new_device.hidInfo->button_output_usages.reserve(max_button_output_count);
-            new_device.hidInfo->button_output_usages_off.reserve(max_button_output_count);
             new_device.hidInfo->value_states = std::move(value_states);
             new_device.hidInfo->value_states_raw = std::move(value_states_raw);
             new_device.hidInfo->value_output_states = std::move(value_output_states);
@@ -1475,11 +1553,28 @@ std::string rawinput::RawInputManager::rawinput_get_device_name(HANDLE hDevice) 
     device_name[1] = '\\'; //
 
     // build string
-    return std::string(device_name.get());
+    std::string name(device_name.get());
+
+    // don't let another device's path stand in for Wine's shared keyboard or mouse
+    const auto *shared = wine_shared_device(name);
+    if (shared != nullptr && reinterpret_cast<uintptr_t>(hDevice) == shared->handle) {
+        if (_stricmp(name.c_str(), shared->name) != 0) {
+            log_misc("rawinput", "Wine reported {} as {}, using {}", shared->desc, name, shared->name);
+        }
+        return shared->name;
+    }
+
+    return name;
 }
 
 std::string rawinput::RawInputManager::rawinput_get_device_description(const rawinput::DeviceInfo &info,
                                                                        const std::string &device_name) {
+
+    // Wine can't tell which physical keyboard or mouse was used
+    const auto *shared = wine_shared_device(device_name);
+    if (shared != nullptr && device_name == shared->name) {
+        return shared->desc;
+    }
 
     // yes this whole motherfucker is just for the device name - gotta <3 microsoft
     std::string device_description;
@@ -1622,7 +1717,7 @@ void rawinput::RawInputManager::devices_remove(const std::string &name) {
         for (auto &device : this->devices) {
 
             // check if name matches
-            if (device.name == name) {
+            if (hotplug_name_matches(name, device.name)) {
 
                 // remove device
                 this->devices_destruct(&device);
@@ -2225,146 +2320,107 @@ void rawinput::RawInputManager::device_write_output(Device *device, bool only_up
 
                     auto &report_data = hid->output_report;
                     auto &usage_list = hid->button_output_usages;
-                    auto &usage_off_list = hid->button_output_usages_off;
-                    std::fill(report_data.begin(), report_data.end(), 0);
+                    if (report_data.empty()) {
+                        break;
+                    }
 
-                    // set buttons
-                    for (size_t cap_no = 0; cap_no < hid->button_output_caps_list.size(); cap_no++) {
-                        auto &button_cap = hid->button_output_caps_list[cap_no];
-                        auto &button_state_list = hid->button_output_states[cap_no];
+                    for (const auto &report : hid->output_report_groups) {
+                        std::fill(report_data.begin(), report_data.end(), 0);
+                        report_data[0] = static_cast<CHAR>(report.report_id);
 
-                        // determine which buttons to turn on
-                        usage_list.clear();
-                        usage_off_list.clear();
-                        for (size_t state_no = 0; state_no < button_state_list.size(); state_no++) {
-                            if (button_state_list[state_no]) {
-                                usage_list.push_back(button_cap.Range.UsageMin + (USAGE) state_no);
-                            } else {
-                                usage_off_list.push_back(button_cap.Range.UsageMin + (USAGE) state_no);
+                        // set buttons
+                        for (const size_t cap_no : report.button_cap_indices) {
+                            const auto &button_cap = hid->button_output_caps_list[cap_no];
+                            const auto &button_state_list = hid->button_output_states[cap_no];
+
+                            // determine which buttons to turn on
+                            usage_list.clear();
+                            for (size_t state_no = 0; state_no < button_state_list.size(); state_no++) {
+                                if (button_state_list[state_no]) {
+                                    usage_list.push_back(button_cap.Range.UsageMin + (USAGE) state_no);
+                                }
+                            }
+
+                            // set the buttons
+                            if (!usage_list.empty()) {
+                                auto usage_list_length = (ULONG) usage_list.size();
+                                HidP_SetButtons(
+                                        HidP_Output,
+                                        button_cap.UsagePage,
+                                        button_cap.LinkCollection,
+                                        usage_list.data(),
+                                        &usage_list_length,
+                                        reinterpret_cast<PHIDP_PREPARSED_DATA>(hid->preparsed_data.get()),
+                                        report_data.data(),
+                                        hid->caps.OutputReportByteLength);
                             }
                         }
 
-                        // set the buttons
-                        auto usage_list_length = (ULONG) usage_list.size();
-                        while (HidP_SetButtons(
-                                       HidP_Output,
-                                       button_cap.UsagePage,
-                                       button_cap.LinkCollection,
-                                       usage_list.data(),
-                                       &usage_list_length,
-                                       reinterpret_cast<PHIDP_PREPARSED_DATA>(hid->preparsed_data.get()),
-                                       report_data.data(),
-                                       hid->caps.OutputReportByteLength) == HIDP_STATUS_INCOMPATIBLE_REPORT_ID) {
+                        // set values
+                        for (const size_t cap_no : report.value_cap_indices) {
+                            const auto &value_cap = hid->value_output_caps_list[cap_no];
+                            const auto &value_state = hid->value_output_states[cap_no];
 
-                            // flush report
-                            HidD_SetOutputReport(
-                                    hid->handle,
+                            // adjust output value per "brightness" setting
+                            auto adjusted_value_state = value_state * HID_LIGHT_BRIGHTNESS / 100;
+
+                            // build value
+                            LONG usage_value = value_cap.LogicalMin +
+                                               lroundf((value_cap.LogicalMax - value_cap.LogicalMin) * adjusted_value_state);
+                            if (usage_value > value_cap.LogicalMax) {
+                                usage_value = value_cap.LogicalMax;
+                            } else if (usage_value < value_cap.LogicalMin) {
+                                usage_value = value_cap.LogicalMin;
+                            }
+
+                            // set the state
+                            HidP_SetUsageValue(
+                                    HidP_Output,
+                                    value_cap.UsagePage,
+                                    value_cap.LinkCollection,
+                                    value_cap.NotRange.Usage,
+                                    static_cast<ULONG>(usage_value),
+                                    reinterpret_cast<PHIDP_PREPARSED_DATA>(hid->preparsed_data.get()),
                                     report_data.data(),
                                     hid->caps.OutputReportByteLength);
-                            std::fill(report_data.begin(), report_data.end(), 0);
                         }
 
-                        // clear the buttons
-                        auto usage_off_list_length = (ULONG) usage_off_list.size();
-                        while (HidP_UnsetButtons(
-                                       HidP_Output,
-                                       button_cap.UsagePage,
-                                       button_cap.LinkCollection,
-                                       usage_off_list.data(),
-                                       &usage_off_list_length,
-                                       reinterpret_cast<PHIDP_PREPARSED_DATA>(hid->preparsed_data.get()),
-                                       report_data.data(),
-                                       hid->caps.OutputReportByteLength) == HIDP_STATUS_INCOMPATIBLE_REPORT_ID) {
+                        // MiniMaid Madness
+                        if (hid->attributes.VendorID == 0xBEEF && hid->attributes.ProductID == 0x5730) {
+                            if (hid->caps.OutputReportByteLength >= 8) {
+                                /*
+                                 * MiniMaid HID Index Positions:
+                                 * 0: HID Report ID
+                                 * 1: EXT Values
+                                 * 2: Cabinet
+                                 * 3: Player 1
+                                 * 4: Player 2
+                                 * 5: Bass
+                                 * 6: Onboard LED Brightness
+                                 * 7: Keyboard Enable
+                                 * 8: Unused 'hax' variable
+                                 */
 
-                            // flush report
-                            DWORD written_bytes = 0;
-                            WriteFile(
-                                    hid->handle,
-                                    report_data.data(),
-                                    hid->caps.OutputReportByteLength,
-                                    &written_bytes,
-                                    nullptr
-                            );
-                            std::fill(report_data.begin(), report_data.end(), 0);
-                        }
-                    }
+                                // put pads in proper mode
+                                // bit 4 high is pad enable.
+                                report_data[3] |= 0x10u; // P1
+                                report_data[4] |= 0x10u; // P2
 
-                    // set values
-                    for (size_t cap_no = 0; cap_no < hid->value_output_caps_list.size(); cap_no++) {
-                        auto &value_cap = hid->value_output_caps_list[cap_no];
-                        auto &value_state = hid->value_output_states[cap_no];
-
-                        // adjust output value per "brightness" setting
-                        auto adjusted_value_state = value_state * HID_LIGHT_BRIGHTNESS / 100;
-
-                        // build value
-                        LONG usage_value = value_cap.LogicalMin +
-                                           lroundf((value_cap.LogicalMax - value_cap.LogicalMin) * adjusted_value_state);
-                        if (usage_value > value_cap.LogicalMax) {
-                            usage_value = value_cap.LogicalMax;
-                        } else if (usage_value < value_cap.LogicalMin) {
-                            usage_value = value_cap.LogicalMin;
+                                // enable keyboard flag
+                                report_data[7] |= 0x01u;
+                            }
                         }
 
-                        // set the state
-                        while (HidP_SetUsageValue(
-                                HidP_Output,
-                                value_cap.UsagePage,
-                                value_cap.LinkCollection,
-                                value_cap.NotRange.Usage,
-                                static_cast<ULONG>(usage_value),
-                                reinterpret_cast<PHIDP_PREPARSED_DATA>(hid->preparsed_data.get()),
+                        // write report
+                        DWORD written_bytes = 0;
+                        WriteFile(
+                                hid->handle,
                                 report_data.data(),
-                                hid->caps.OutputReportByteLength) == HIDP_STATUS_INCOMPATIBLE_REPORT_ID) {
-
-                            // flush report
-                            DWORD written_bytes = 0;
-                            WriteFile(
-                                    hid->handle,
-                                    report_data.data(),
-                                    hid->caps.OutputReportByteLength,
-                                    &written_bytes,
-                                    nullptr
-                            );
-                            std::fill(report_data.begin(), report_data.end(), 0);
-                        }
+                                hid->caps.OutputReportByteLength,
+                                &written_bytes,
+                                nullptr
+                        );
                     }
-
-                    // MiniMaid Madness
-                    if (hid->attributes.VendorID == 0xBEEF && hid->attributes.ProductID == 0x5730) {
-                        if (hid->caps.OutputReportByteLength >= 8) {
-                            /*
-                             * MiniMaid HID Index Positions:
-                             * 0: HID Report ID
-                             * 1: EXT Values
-                             * 2: Cabinet
-                             * 3: Player 1
-                             * 4: Player 2
-                             * 5: Bass
-                             * 6: Onboard LED Brightness
-                             * 7: Keyboard Enable
-                             * 8: Unused 'hax' variable
-                             */
-
-                            // put pads in proper mode
-                            // bit 4 high is pad enable.
-                            report_data[3] |= 0x10u; // P1
-                            report_data[4] |= 0x10u; // P2
-
-                            // enable keyboard flag
-                            report_data[7] |= 0x01u;
-                        }
-                    }
-
-                    // write final report
-                    DWORD written_bytes = 0;
-                    WriteFile(
-                            hid->handle,
-                            report_data.data(),
-                            hid->caps.OutputReportByteLength,
-                            &written_bytes,
-                            nullptr
-                    );
 
                     break;
                 }
@@ -2670,53 +2726,40 @@ rawinput::Device *rawinput::RawInputManager::devices_get(const std::string &name
     // the returned pointer stays valid after unlock because devices is a std::list
     std::lock_guard<std::recursive_mutex> lock(this->devices_mutex);
 
-    // check if caller wants only updated devices
-    if (updated) {
-
-        // iterate the devices
+    auto find_device = [this](std::string_view target) -> Device * {
         for (auto &device : this->devices) {
-
-            // check if the device names match
-            if (device.name == name) {
-
-                // lock the device since we are messing with updated
-                device.mutex->lock();
-
-                // was the device updated?
-                if (device.updated) {
-
-                    // next call shouldn't trigger
-                    device.updated = false;
-
-                    // unlock the device
-                    device.mutex->unlock();
-
-                    // return the device
-                    return &device;
-
-                } else {
-
-                    // unlock the device again
-                    device.mutex->unlock();
-
-                    // return null since the device wasn't updated
-                    return nullptr;
-                }
-            }
-        }
-
-    } else {
-
-        // just the usual "lookup by name"
-        for (auto &device : this->devices) {
-            if (device.name == name) {
+            if (device.name == target) {
                 return &device;
             }
         }
+        return nullptr;
+    };
+
+    auto *device = find_device(name);
+    if (device == nullptr) {
+
+        // under Wine, a config can still name the device that stood in for the shared keyboard or
+        // mouse, or a keyboard from another PC. input only ever comes from the shared device
+        const auto *shared = wine_shared_device(name);
+        if (shared != nullptr && name != shared->name) {
+            device = find_device(shared->name);
+        }
+    }
+    if (device == nullptr) {
+        return nullptr;
     }
 
-    // device not found
-    return nullptr;
+    // check if caller wants only updated devices
+    if (updated) {
+        std::lock_guard<std::mutex> device_lock(*device->mutex);
+        if (device->updated) {
+            device->updated = false;
+            return device;
+        }
+        return nullptr;
+    }
+
+    return device;
 }
 
 bool rawinput::RawInputManager::keyboard_combo_pressed(uint16_t first, uint16_t second) {

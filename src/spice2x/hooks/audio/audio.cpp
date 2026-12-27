@@ -1,5 +1,6 @@
 #include "audio.h"
 
+#include <atomic>
 #include <vector>
 
 #include <windows.h>
@@ -45,7 +46,8 @@ namespace hooks::audio {
     std::optional<DownmixAlgorithm> DOWNMIX_ALGORITHM = std::nullopt;
     float VOLUME_BOOST = 1.0f;
     std::optional<uint32_t> RESAMPLE_RATE = std::nullopt;
-    std::optional<uint32_t> EXCLUSIVE_BUFFER_MS = std::nullopt;
+    bool BUFFER_SIZE_IN_FRAMES = false;
+    std::optional<uint32_t> EXCLUSIVE_BUFFER_SIZE = std::nullopt;
     bool WASAPI_COMPATIBILITY_MODE = false;
     bool USE_DUMMY = false;
     WAVEFORMATEXTENSIBLE FORMAT {};
@@ -60,6 +62,29 @@ namespace hooks::audio {
     IAudioClient *CLIENT = nullptr;
     static std::mutex CLIENT_LOCK;
     static bool CLIENT_STOPPING = false;
+
+    void log_iidx_buffer_size(uint32_t frames) {
+        if (!frames || !avs::game::is_model("LDJ")) {
+            return;
+        }
+
+        // the game can query the same buffer size repeatedly
+        static std::atomic<uint32_t> last_frames {0};
+        if (last_frames.exchange(frames, std::memory_order_relaxed) == frames) {
+            return;
+        }
+
+        log_info("iidx", "game audio buffer size: {} frames", frames);
+
+        // Play Record converts stereo audio in blocks of four 16-bit stereo frames
+        // otherwise, the game may corrupt heap and silently crash without any traces
+        if (frames % 4 != 0) {
+            log_warning(
+                "iidx",
+                "Play Record feature will likely crash with an audio buffer of {} frames due to a bug in bm2dx. "
+                "To work around this, use a buffer size divisible by 4.", frames);
+        }
+    }
 
     void set_active_client(IAudioClient *client, const char *source) {
         IAudioClient *previous_client = nullptr;
