@@ -16,6 +16,7 @@
 
 #include "realtek_vefx_audio.h"
 #include "hooks/audio/backends/mmdevice/device.h"
+#include "hooks/audio/backends/mmdevice/device_collection.h"
 #include "hooks/audio/backends/mmdevice/device_enumerator.h"
 #include "hooks/audio/backends/wasapi/audio_client.h"
 #include "hooks/audio/backends/wasapi/util.h"
@@ -23,6 +24,7 @@
 #include "hooks/audio/util.h"
 #include "util/detour.h"
 #include "util/logging.h"
+#include "util/sysutils.h"
 
 namespace games::iidx::realtek_vefx {
     using Microsoft::WRL::ComPtr;
@@ -324,7 +326,7 @@ namespace games::iidx::realtek_vefx {
     // DirectSound mixes keysounds and music from separate secondary buffers. Intercept
     // the final stream instead of adding a separate effect chain to every keysound.
     struct AudioClient final : WrappedIAudioClient {
-        explicit AudioClient(IAudioClient *client) : WrappedIAudioClient(client, nullptr) {
+        explicit AudioClient(IAudioClient *client) : WrappedIAudioClient(client) {
         }
 
         // the shared audio hook can retain the inner client after DirectSound is done.
@@ -397,6 +399,27 @@ namespace games::iidx::realtek_vefx {
         }
     };
 
+    // Wine's DirectSound picks its output from the endpoint list, not by ID.
+    struct Collection final : WrappedIMMDeviceCollection {
+        explicit Collection(IMMDeviceCollection *original)
+            : WrappedIMMDeviceCollection(original, eRender), original(original) {
+        }
+
+        IMMDeviceCollection *const original;
+
+        HRESULT WINAPI GetCount(UINT *count) override {
+            return original->GetCount(count);
+        }
+
+        HRESULT WINAPI Item(UINT index, IMMDevice **device) override {
+            auto hr = original->Item(index, device);
+            if (SUCCEEDED(hr) && device && *device) {
+                *device = WrappedIMMDevice::wrap<Device>(*device);
+            }
+            return hr;
+        }
+    };
+
     struct Enumerator final : WrappedIMMDeviceEnumerator {
         explicit Enumerator(IMMDeviceEnumerator *original)
             : WrappedIMMDeviceEnumerator(original), original(original) {
@@ -404,19 +427,41 @@ namespace games::iidx::realtek_vefx {
 
         IMMDeviceEnumerator *const original;
 
-        // leave endpoint enumeration to the shared audio hook.
+        // Wine's enumerator is a static object whose reference count never reaches zero.
+        std::atomic<ULONG> refs = 1;
+
+        ULONG WINAPI AddRef() override {
+            return ++refs;
+        }
+
+        ULONG WINAPI Release() override {
+            const auto remaining = --refs;
+            if (!remaining) {
+                original->Release();
+                delete this;
+            }
+            return remaining;
+        }
+
+        // leave endpoint enumeration to the shared audio hook, except under Wine.
         HRESULT WINAPI EnumAudioEndpoints(EDataFlow flow, DWORD mask,
                 IMMDeviceCollection **devices) override {
-            return original->EnumAudioEndpoints(flow, mask, devices);
+            auto hr = original->EnumAudioEndpoints(flow, mask, devices);
+            if (sysutils::is_wine() && SUCCEEDED(hr) && flow == eRender && devices && *devices) {
+                *devices = new Collection(*devices);
+            }
+            return hr;
         }
 
         // Hypersonik opens the default console output instead of looking it up by ID.
         // keep the shared WASAPI wrapper underneath VEFX so redirects still work.
+        // wrap every role under Wine, which compares the default device to the endpoint list.
         HRESULT WINAPI GetDefaultAudioEndpoint(EDataFlow flow, ERole role,
                 IMMDevice **device) override {
             auto hr = original->GetDefaultAudioEndpoint(flow, role, device);
-            if (SUCCEEDED(hr) && flow == eRender && role == eConsole && device && *device) {
-                *device = new Device(*device);
+            if (SUCCEEDED(hr) && flow == eRender && (role == eConsole || sysutils::is_wine())
+                    && device && *device) {
+                *device = WrappedIMMDevice::wrap<Device>(*device);
             }
             return hr;
         }
@@ -425,7 +470,7 @@ namespace games::iidx::realtek_vefx {
         HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice **device) override {
             auto hr = original->GetDevice(id, device);
             if (SUCCEEDED(hr) && device && *device) {
-                *device = new Device(*device);
+                *device = WrappedIMMDevice::wrap<Device>(*device);
             }
             return hr;
         }

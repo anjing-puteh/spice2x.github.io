@@ -1,7 +1,5 @@
 #include "device.h"
 
-#include <mutex>
-
 #include <audioclient.h>
 #include <endpointvolume.h>
 
@@ -49,19 +47,27 @@ HRESULT STDMETHODCALLTYPE WrappedIMMDevice::QueryInterface(REFIID riid, void **p
     return pReal->QueryInterface(riid, ppvObj);
 }
 ULONG STDMETHODCALLTYPE WrappedIMMDevice::AddRef() {
-    return pReal->AddRef();
+    return ++refs;
 }
 ULONG STDMETHODCALLTYPE WrappedIMMDevice::Release() {
-
-    // get reference count of underlying interface
-    ULONG refs = pReal != nullptr ? pReal->Release() : 0;
-
-    if (refs == 0) {
-        log_misc("audio::mmdevice", "WrappedIMMDevice::Release");
-        delete this;
+    // serialize the final decrement with cache lookup so wrap() cannot revive a wrapper
+    std::unique_lock<std::mutex> guard;
+    if (cache) {
+        guard = std::unique_lock(cache->lock);
     }
 
-    return refs;
+    const auto remaining = --refs;
+    if (!remaining) {
+        if (cache) {
+            cache->devices.erase(pReal);
+            guard.unlock();
+        }
+
+        // the endpoint may itself be a wrapper with its own cache lock
+        pReal->Release();
+        delete this;
+    }
+    return remaining;
 }
 
 // IMMDevice
